@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Species Assembly Summaries</title>
+
+  <style>
+    body {
+      font-family: Arial, Helvetica, sans-serif;
+      background: #eaeaea;
+      margin: 0;
+      padding: 30px 16px;
+      display: flex;
+      justify-content: center;
+    }
+    .panel {
+      width: 560px;
+      background: #fff;
+      border: 1px solid #cfcfcf;
+      padding: 24px;
+    }
+    h1 {
+      margin: 0 0 14px;
+      font-size: 22px;
+      font-weight: 700;
+      color: #222;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    label {
+      font-size: 12px;
+      color: #333;
+      width: 52px;
+    }
+    select {
+      width: 240px;
+      padding: 5px 8px;
+      font-size: 12px;
+      border: 1px solid #777;
+      background: #fff;
+    }
+    .species-name {
+      font-size: 18px;
+      font-weight: 700;
+      margin: 8px 0 10px;
+      color: #222;
+    }
+    .total {
+      font-size: 12px;
+      color: #222;
+      margin: 0 0 10px;
+    }
+    .divider { border-top: 2px solid #333; margin: 10px 0 0; }
+    .list { border-bottom: 2px solid #333; }
+    .item { font-size: 12px; color: #222; padding: 6px 10px; }
+    .item:nth-child(even) { background: #d9d9d9; }
+    .status { font-size: 12px; color: #666; margin: 6px 0 8px; min-height: 16px; }
+    .hidden { display: none; }
+  </style>
+</head>
+
+<body>
+  <div class="panel">
+    <h1>Species Assembly Summaries</h1>
+
+    <div class="row">
+      <label for="speciesSelect">Species</label>
+      <select id="speciesSelect" disabled>
+        <option value="">Loading...</option>
+      </select>
+    </div>
+
+    <div id="status" class="status"></div>
+
+    <div id="output" class="hidden">
+      <div id="speciesName" class="species-name"></div>
+      <div id="totalLength" class="total"></div>
+      <div class="divider"></div>
+      <div id="chromList" class="list"></div>
+    </div>
+  </div>
+
+  <script>
+    // Ensembl REST base URL
+    const API_BASE = "https://rest.ensembl.org";
+
+    // Grab DOM once, reuse everywhere
+    const speciesSelect = document.getElementById("speciesSelect");
+    const statusEl = document.getElementById("status");
+    const outputEl = document.getElementById("output");
+    const speciesNameEl = document.getElementById("speciesName");
+    const totalLengthEl = document.getElementById("totalLength");
+    const chromListEl = document.getElementById("chromList");
+
+    // Small in-memory caches to avoid re-fetching the same things
+    // (This keeps the UI snappy even if user clicks around a lot.)
+    let cachedSpecies = null;          // Array of { name, display }
+    const cachedAssembly = new Map();  // Map<speciesName, assemblyJson>
+
+    // If user changes species quickly, cancel the previous request
+    let currentRequestController = null;
+
+    // Tiny debounce so we don't spam the API on fast dropdown changes
+    let changeTimer = null;
+
+    function setStatus(msg) {
+      statusEl.textContent = msg || "";
+    }
+
+    // Simple JSON fetch helper (Ensembl requires Accept header)
+    async function fetchJson(path, { signal } = {}) {
+      const res = await fetch(API_BASE + path, {
+        headers: { "Accept": "application/json" },
+        signal
+      });
+
+      if (!res.ok) {
+        const txt = await res.text().catch(() => "");
+        throw new Error(`HTTP ${res.status} ${res.statusText} ${txt}`);
+      }
+
+      return res.json();
+    }
+
+    function formatBp(bp) {
+      return Number(bp).toLocaleString("en-GB") + " bp";
+    }
+
+    // Mock shows Mb for most chromosomes, and Kb for MT
+    function formatChromSize(bp) {
+      const n = Number(bp);
+      if (!Number.isFinite(n)) return "-";
+
+      if (n < 1_000_000) return (n / 1000).toFixed(2) + " Kb";
+      return (n / 1_000_000).toFixed(2) + " Mb";
+    }
+
+    // Karyotype defines the custom order (1..22, X, Y, MT)
+    function buildKaryotypeOrder(karyotype) {
+      const order = new Map();
+      if (Array.isArray(karyotype)) {
+        karyotype.forEach((name, idx) => order.set(String(name), idx));
+      }
+      return order;
+    }
+
+    function populateSpeciesDropdown(list) {
+      speciesSelect.innerHTML = `<option value="">Select a species</option>`;
+      list.forEach(s => {
+        const opt = document.createElement("option");
+        opt.value = s.name;          // used in /info/assembly/{species}
+        opt.textContent = s.display; // shown in dropdown
+        speciesSelect.appendChild(opt);
+      });
+    }
+
+    function renderAssemblyView({ displayName, totalLengthBp, chromosomes, karyotypeOrder }) {
+      outputEl.classList.remove("hidden");
+      speciesNameEl.textContent = displayName;
+      totalLengthEl.textContent = `Total Length: ${formatBp(totalLengthBp)}`;
+
+      // Order chromosomes based on karyotype
+      chromosomes.sort((a, b) => {
+        const ai = karyotypeOrder.has(a.name) ? karyotypeOrder.get(a.name) : 999999;
+        const bi = karyotypeOrder.has(b.name) ? karyotypeOrder.get(b.name) : 999999;
+        return ai - bi;
+      });
+
+      // Render list (DocumentFragment keeps DOM updates cheap)
+      chromListEl.innerHTML = "";
+      const frag = document.createDocumentFragment();
+
+      chromosomes.forEach(c => {
+        const row = document.createElement("div");
+        row.className = "item";
+        row.textContent = `${c.name}: ${formatChromSize(c.length)}`;
+        frag.appendChild(row);
+      });
+
+      chromListEl.appendChild(frag);
+    }
+
+    async function loadSpecies() {
+      setStatus("Loading species...");
+      speciesSelect.disabled = true;
+
+      // If we already loaded species once, just reuse it
+      if (cachedSpecies) {
+        populateSpeciesDropdown(cachedSpecies);
+        speciesSelect.disabled = false;
+        setStatus("");
+        return;
+      }
+
+      const data = await fetchJson("/info/species");
+      const all = Array.isArray(data?.species) ? data.species : [];
+
+      // Dropdown includes only species where groups includes "variation"
+      const filtered = all
+        .filter(s => Array.isArray(s.groups) && s.groups.includes("variation"))
+        .map(s => ({ name: s.name, display: s.display_name || s.name }))
+        .sort((a, b) => a.display.localeCompare(b.display));
+
+      cachedSpecies = filtered;
+      populateSpeciesDropdown(filtered);
+
+      speciesSelect.disabled = false;
+      setStatus("");
+    }
+
+    function extractChromosomes(assembly) {
+      const regions = Array.isArray(assembly?.top_level_region) ? assembly.top_level_region : [];
+
+      // We keep coord_system=chromosome plus mitochondrial (MT/M)
+      return regions
+        .filter(r => {
+          const cs = String(r.coord_system || "").toLowerCase();
+          const name = String(r.name || "");
+          return cs === "chromosome" || name === "MT" || name === "M";
+        })
+        .map(r => ({ name: String(r.name), length: Number(r.length) }))
+        .filter(x => x.name && Number.isFinite(x.length));
+    }
+
+    function computeTotalLengthBp(assembly, chromosomes) {
+      // Ensembl responses can vary.
+      // Prefer total_length if present. Else base_pairs. Else sum what we display.
+      const sumChrom = chromosomes.reduce((s, c) => s + (Number(c.length) || 0), 0);
+
+      return (
+        Number(assembly?.total_length) ||
+        Number(assembly?.base_pairs) ||
+        sumChrom
+      );
+    }
+
+    function getSelectedDisplayName(speciesName, assembly) {
+      // Use dropdown label
+      const selectedText = speciesSelect.options[speciesSelect.selectedIndex]?.text;
+      return selectedText || assembly?.species || speciesName;
+    }
+
+    async function loadAssembly(speciesName) {
+      if (!speciesName) {
+        outputEl.classList.add("hidden");
+        setStatus("");
+        return;
+      }
+
+      // cancel previous request if user switches quickly
+      if (currentRequestController) currentRequestController.abort();
+      currentRequestController = new AbortController();
+
+      setStatus("Loading assembly info...");
+      outputEl.classList.add("hidden");
+
+      // Cache hit using it for instant render
+      if (cachedAssembly.has(speciesName)) {
+        const assembly = cachedAssembly.get(speciesName);
+        const chromosomes = extractChromosomes(assembly);
+        const karyotypeOrder = buildKaryotypeOrder(assembly?.karyotype);
+        const totalLengthBp = computeTotalLengthBp(assembly, chromosomes);
+
+        setStatus("");
+        renderAssemblyView({
+          displayName: getSelectedDisplayName(speciesName, assembly),
+          totalLengthBp,
+          chromosomes,
+          karyotypeOrder
+        });
+        return;
+      }
+
+      try {
+        const assembly = await fetchJson(`/info/assembly/${encodeURIComponent(speciesName)}`, {
+          signal: currentRequestController.signal
+        });
+
+        cachedAssembly.set(speciesName, assembly);
+
+        const chromosomes = extractChromosomes(assembly);
+        const karyotypeOrder = buildKaryotypeOrder(assembly?.karyotype);
+        const totalLengthBp = computeTotalLengthBp(assembly, chromosomes);
+
+        setStatus("");
+        renderAssemblyView({
+          displayName: getSelectedDisplayName(speciesName, assembly),
+          totalLengthBp,
+          chromosomes,
+          karyotypeOrder
+        });
+      } catch (err) {
+        // Abort is expected when user changes selection fast
+        if (err?.name === "AbortError") return;
+
+        console.error(err);
+        setStatus("Failed to load assembly info. Please try again.");
+        outputEl.classList.add("hidden");
+      }
+    }
+
+    // Boot the page ---
+    (async function init() {
+      try {
+        await loadSpecies();
+      } catch (err) {
+        console.error(err);
+        setStatus("Failed to load species list.");
+        speciesSelect.innerHTML = `<option value="">Error</option>`;
+      }
+    })();
+
+    // Dropdown change with a small debounce
+    speciesSelect.addEventListener("change", (e) => {
+      const value = e.target.value;
+
+      if (changeTimer) clearTimeout(changeTimer);
+      changeTimer = setTimeout(() => {
+        loadAssembly(value);
+      }, 150);
+    });
+  </script>
+</body>
+</html>
